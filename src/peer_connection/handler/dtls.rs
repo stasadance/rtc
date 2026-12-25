@@ -396,6 +396,14 @@ impl<'a>
                         dtls_handshake_config,
                         None,
                     )?;
+                    // Send the ClientHello now, not at the next handle_timeout.
+                    while let Some(transmit) = dtls_endpoint.poll_transmit() {
+                        self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                            now: transmit.now,
+                            transport: transmit.transport,
+                            message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
+                        });
+                    }
                 };
             }
         } else {
@@ -603,6 +611,55 @@ mod tests {
             peer_chain,
             context.dtls_transport.get_remote_certificates(),
             "the whole chain is retained, not just the first entry the stats path consumes"
+        );
+        Ok(())
+    }
+
+    // Waiting for the next timeout to send it costs up to one ICE check interval (200 ms).
+    #[test]
+    fn selected_pair_sends_the_client_hello_at_once() -> Result<()> {
+        let provider =
+            crypto::default_provider().expect("a built-in crypto provider is enabled for tests");
+        let mut transport = DtlsTransport::new(
+            crate::peer_connection::transport::dtls::RTCDtlsTransportConfig {
+                id: test_transport_id(TransportKind::Dtls),
+                ice_transport_id: test_transport_id(TransportKind::Ice),
+                certificates: vec![],
+                answering_dtls_role: RTCDtlsRole::Client,
+                srtp_protection_profiles: vec![],
+                dtls_cipher_suites: vec![],
+                allow_insecure_verification_algorithm: false,
+                disable_certificate_fingerprint_verification: false,
+                replay_protection: Default::default(),
+                crypto_provider: provider,
+            },
+        )?;
+        transport.start(
+            crate::peer_connection::transport::ice::role::RTCIceRole::Controlled,
+            crate::peer_connection::transport::dtls::parameters::RTCDtlsParameters {
+                role: RTCDtlsRole::Auto,
+                fingerprints: vec![],
+            },
+        )?;
+        assert_eq!(transport.dtls_role, RTCDtlsRole::Client);
+        let mut context = DtlsHandlerContext::new(transport);
+        let mut stats = RTCStatsAccumulator::default();
+        let mut handler = DtlsHandler::new(&mut context, &mut stats);
+
+        sansio::Protocol::handle_event(
+            &mut handler,
+            TaggedRTCEventInternal {
+                now: Instant::now(),
+                event: RTCEventInternal::ICESelectedCandidatePairChange,
+            },
+        )?;
+
+        assert!(
+            matches!(
+                sansio::Protocol::poll_write(&mut handler).map(|m| m.message),
+                Some(RTCMessageInternal::Dtls(DTLSMessage::Raw(_)))
+            ),
+            "the ClientHello must not wait for handle_timeout"
         );
         Ok(())
     }
