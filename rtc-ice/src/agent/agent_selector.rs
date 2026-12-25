@@ -1,7 +1,7 @@
 use crate::agent::Agent;
 use log::{debug, error, trace, warn};
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use stun::attributes::*;
 use stun::fingerprint::*;
 use stun::integrity::*;
@@ -10,6 +10,12 @@ use stun::textattrs::*;
 
 use crate::attributes::{control::*, priority::*, use_candidate::*};
 use crate::candidate::{candidate_pair::*, *};
+
+/// How long a lite agent stays on a nominated pair after the peer's last USE-CANDIDATE for it
+/// before following a nomination of another pair. A peer using aggressive nomination puts
+/// USE-CANDIDATE on every check, so nominations of several pairs arrive together, and a late
+/// packet for the old pair can arrive after a switch. Neither should move the agent.
+const LITE_RENOMINATION_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 trait ControllingSelector {
     fn start(&mut self, now: Instant);
@@ -518,6 +524,16 @@ impl ControlledSelector for Agent {
                     self.remote_candidates[p.remote_index].addr(),
                     rtt.as_millis()
                 );
+
+                // A lite agent only checks a pair the peer has just checked, so this response
+                // means the pair works both ways. Use it now instead of waiting another round
+                // trip for USE-CANDIDATE. It isn't nominated yet: the peer can still nominate
+                // another pair, see handle_binding_request.
+                if self.lite && self.get_selected_pair().is_none() {
+                    self.set_selected_pair(Some(now), Some(pair_index));
+                    self.candidate_pairs[pair_index].nominated = false;
+                    self.last_nomination = None;
+                }
             } else {
                 // This shouldn't happen
                 error!("Success response from invalid candidate pair");
@@ -555,8 +571,24 @@ impl ControlledSelector for Agent {
                     // previously sent by this pair produced a successful response and
                     // generated a valid pair (Section 7.2.5.3.2).  The agent sets the
                     // nominated flag value of the valid pair to true.
-                    if self.get_selected_pair().is_none() {
+                    let selected = self.get_selected_pair();
+                    if !self.lite {
+                        if selected.is_none() {
+                            self.set_selected_pair(Some(now), Some(pair_index));
+                        }
+                    } else if selected == Some(pair_index) {
+                        self.candidate_pairs[pair_index].nominated = true;
+                        self.last_nomination = Some(now);
+                    } else if self.last_nomination.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= LITE_RENOMINATION_MIN_INTERVAL
+                    }) {
+                        // Follow the peer to another pair: at once if the current one is only
+                        // this agent's early pick, else once the peer has stopped nominating it.
+                        if let Some(selected) = selected {
+                            self.candidate_pairs[selected].nominated = false;
+                        }
                         self.set_selected_pair(Some(now), Some(pair_index));
+                        self.last_nomination = Some(now);
                     }
                     self.send_binding_success(now, m, local_index, remote_index);
                 } else {
