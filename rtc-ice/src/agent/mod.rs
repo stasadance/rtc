@@ -151,6 +151,9 @@ pub struct Agent {
     pub(crate) candidate_pairs: Vec<CandidatePair>,
     pub(crate) nominated_pair: Option<usize>,
     pub(crate) selected_pair: Option<usize>,
+    /// Lite agent: when the peer last nominated the selected pair. `None` while that pair is the
+    /// agent's own early pick.
+    pub(crate) last_nomination: Option<Instant>,
 
     // LRU of outbound Binding request Transaction IDs
     pub(crate) pending_binding_requests: Vec<BindingRequest>,
@@ -268,6 +271,7 @@ impl Agent {
 
             nominated_pair: None,
             selected_pair: None,
+            last_nomination: None,
             candidate_pairs: vec![],
 
             connection_state: ConnectionState::New,
@@ -847,6 +851,7 @@ impl Agent {
             }
         } else {
             self.selected_pair = None;
+            self.last_nomination = None;
         }
     }
 

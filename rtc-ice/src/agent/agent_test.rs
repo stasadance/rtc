@@ -3575,3 +3575,164 @@ fn test_controlling_rechecks_failed_pair_on_inbound_binding_request() -> Result<
     a.close()?;
     Ok(())
 }
+
+/// A controlled agent with one local candidate and `remotes` remote ones, and no checks sent yet.
+fn controlled_agent(now: Instant, lite: bool, remotes: &[&str]) -> Result<Agent> {
+    let mut a = Agent::new(
+        now,
+        Arc::new(AgentConfig {
+            lite,
+            candidate_types: vec![CandidateType::Host],
+            ..Default::default()
+        }),
+        test_crypto_provider(),
+    )?;
+    let host = |address: &str| {
+        CandidateHostConfig {
+            base_config: CandidateConfig {
+                network: "udp".to_owned(),
+                address: address.to_owned(),
+                port: 7777,
+                component: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()
+    };
+    a.add_local_candidate(host("192.168.0.2")?)?;
+    for remote in remotes {
+        a.add_remote_candidate(host(remote)?)?;
+    }
+    a.start_connectivity_checks(
+        now,
+        false,
+        "remote_ufrag".to_owned(),
+        "remote_password_0123456789".to_owned(),
+    )?;
+    while a.event_outs.pop_front().is_some() {}
+    Ok(a)
+}
+
+/// The peer's check on the pair with remote candidate `remote`.
+fn peer_check(a: &mut Agent, now: Instant, remote: usize, use_candidate: bool) -> Result<()> {
+    use crate::attributes::control::AttrControlling;
+
+    let mut attrs: Vec<Box<dyn Setter>> = vec![
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(AttrControlling(1)),
+    ];
+    if use_candidate {
+        attrs.push(Box::<UseCandidateAttr>::default());
+    }
+    let mut msg = Message::new();
+    msg.build(&attrs)?;
+    a.handle_binding_request(now, &msg, 0, remote);
+    Ok(())
+}
+
+/// The peer's answer to the agent's last check.
+fn answer_last_check(a: &mut Agent, now: Instant, remote: usize) -> Result<()> {
+    let check = a
+        .pending_binding_requests
+        .last()
+        .expect("a check is pending");
+    let (id, addr) = (check.transaction_id, check.destination);
+    let mut msg = Message::new();
+    msg.build(&[Box::new(BINDING_SUCCESS), Box::new(id)])?;
+    a.handle_success_response(now, &msg, 0, remote, addr);
+    Ok(())
+}
+
+/// The remote address of each SelectedCandidatePairChange raised since the last call.
+fn selected_events(a: &mut Agent) -> Vec<String> {
+    let mut out = vec![];
+    while let Some(evt) = a.event_outs.pop_front() {
+        if let Event::SelectedCandidatePairChange(_, remote) = evt.event {
+            out.push(remote.addr().ip().to_string());
+        }
+    }
+    out
+}
+
+#[test]
+fn test_lite_selects_pair_when_its_own_check_succeeds() -> Result<()> {
+    let now = Instant::now();
+    let mut a = controlled_agent(now, true, &["172.17.0.3"])?;
+
+    // The peer's check alone proves only one direction.
+    peer_check(&mut a, now, 0, false)?;
+    assert_eq!(a.get_selected_pair(), None);
+    assert!(selected_events(&mut a).is_empty());
+
+    answer_last_check(&mut a, now, 0)?;
+    assert_eq!(a.get_selected_pair(), Some(0));
+    assert_eq!(a.state(), ConnectionState::Connected);
+    assert!(
+        !a.candidate_pairs[0].nominated,
+        "the peer hasn't nominated it"
+    );
+    assert_eq!(selected_events(&mut a), ["172.17.0.3"]);
+
+    // The nomination of the same pair changes nothing but the flag.
+    peer_check(&mut a, now, 0, true)?;
+    assert!(a.candidate_pairs[0].nominated);
+    assert!(selected_events(&mut a).is_empty());
+
+    a.close()
+}
+
+#[test]
+fn test_lite_follows_the_peers_nomination() -> Result<()> {
+    let now = Instant::now();
+    let mut a = controlled_agent(now, true, &["172.17.0.3", "172.17.0.4"])?;
+
+    peer_check(&mut a, now, 0, false)?;
+    answer_last_check(&mut a, now, 0)?;
+    // A second working pair doesn't replace the first by itself.
+    peer_check(&mut a, now, 1, false)?;
+    answer_last_check(&mut a, now, 1)?;
+    assert_eq!(selected_events(&mut a), ["172.17.0.3"]);
+
+    // Nominating another pair than the agent's own pick takes effect at once.
+    peer_check(&mut a, now, 1, true)?;
+    assert_eq!(a.get_selected_pair(), Some(1));
+    assert_eq!(selected_events(&mut a), ["172.17.0.4"]);
+    assert!(a.candidate_pairs[1].nominated);
+
+    // Aggressive nomination or a late packet: another nomination right after doesn't move it.
+    peer_check(&mut a, now + Duration::from_millis(100), 0, true)?;
+    assert_eq!(a.get_selected_pair(), Some(1));
+
+    // The peer stops nominating the pair and moves back to the first.
+    peer_check(&mut a, now + Duration::from_secs(1), 0, true)?;
+    assert_eq!(a.get_selected_pair(), Some(0));
+    assert_eq!(selected_events(&mut a), ["172.17.0.3"]);
+    assert!(a.candidate_pairs[0].nominated);
+    assert!(!a.candidate_pairs[1].nominated);
+
+    a.close()
+}
+
+#[test]
+fn test_full_controlled_agent_waits_for_nomination() -> Result<()> {
+    let now = Instant::now();
+    let mut a = controlled_agent(now, false, &["172.17.0.3", "172.17.0.4"])?;
+
+    for remote in [0, 1] {
+        peer_check(&mut a, now, remote, false)?;
+        answer_last_check(&mut a, now, remote)?;
+    }
+    assert_eq!(a.get_selected_pair(), None);
+
+    peer_check(&mut a, now, 0, true)?;
+    peer_check(&mut a, now, 1, true)?;
+    assert_eq!(
+        selected_events(&mut a),
+        ["172.17.0.3"],
+        "keeps the first nominated pair"
+    );
+
+    a.close()
+}
